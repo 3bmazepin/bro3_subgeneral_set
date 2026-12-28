@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         bro3_subgeneral_set_20261227_v50
+// @name         bro3_subgeneral_set_20261228_v54
 // @namespace    bro3_subgeneral_set
-// @version      20261227-v50
-// @description  副将配置を10パターンに保存・切替し、操作パネルの最小化に対応（20261227-v50）
+// @version      20261228-v54
+// @description  副将配置を10パターンに保存・切替し、操作パネルの最小化・応答再利用・装着中副将の移動元確認・副将から主将への切替に対応するテスト版（20261228-v54）
 // @match        https://*.3gokushi.jp/card/deck.php*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -47,7 +47,7 @@
   const heading = document.createElement('legend');
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
-  heading.textContent = '副将セットツール（bro3_subgeneral_set_20261227_v50）';
+  heading.textContent = '副将セットツール（bro3_subgeneral_set_20261228_v54）テスト版';
   panel.append(heading, status);
   status.style.whiteSpace = 'pre-wrap';
   const issues = document.createElement('details');
@@ -84,10 +84,12 @@
     (wrapper || document.body).prepend(panel);
   }
 
+  let activeSwitchMetrics = null;
   async function load(url, path, body, verifyAfterDeckRedirect = false) {
     if (url.origin !== location.origin || url.pathname !== path) {
       throw new Error('ゲーム内の操作先を確認できません。');
     }
+    if (activeSwitchMetrics) activeSwitchMetrics[body ? 'post' : 'get']++;
     const response = await fetch(url, {
       credentials: 'same-origin',
       mode: 'same-origin',
@@ -105,6 +107,8 @@
         (validId(card) ? '／主将ID ' + card : '');
       const error = new Error(context + 'に失敗しました（HTTP ' + response.status +
         (result.origin === location.origin ? '、応答先 ' + result.pathname : '、別サイトへ転送') + '）。');
+      error.unavailableSourceHint = !body && path === setPath && response.ok && response.redirected &&
+        result.origin === location.origin && result.pathname === deckPath;
       throw error;
     }
     return new DOMParser().parseFromString(await response.text(), 'text/html');
@@ -433,7 +437,7 @@
     return {url, doc, state, current};
   }
 
-  async function switchChange(view, id, slot, card) {
+  async function switchChange(view, id, slot, card, responseCache) {
     const removing = card === null;
     const form = removing ? view.current.form : view.state.setForm;
     const body = formData(form);
@@ -448,12 +452,17 @@
         }
       }
     }
+    responseCache?.clear();
     const result = await load(new URL(form.getAttribute('action'), view.url), setPath, body, true);
     const notice = refusal(result);
     let confirmed;
     if (result?.querySelector('.sgSlotListTable') && result.querySelector('#union_data')) {
       try {
-        confirmed = readState(result, id).slots.get(slot);
+        const state = readState(result, id);
+        confirmed = state.slots.get(slot);
+        if (confirmed?.card === card) {
+          responseCache?.set(id, {url: switchUrl(id, slot), doc: result, state, current: confirmed, slot});
+        }
       } catch {
         // A POST can return a different view. Confirm the original target with a GET.
       }
@@ -461,7 +470,10 @@
     if (confirmed?.card === card) return '';
 
     const fresh = await readSwitchSlot(id, slot);
-    if (fresh.current?.card === card) return '';
+    if (fresh.current?.card === card) {
+      responseCache?.set(id, {...fresh, slot});
+      return '';
+    }
     if (fresh.current?.card === view.current.card) {
       const reason = notice || refusal(fresh.doc);
       const blockers = removing ? [] : candidateBlockers(fresh.doc, card);
@@ -500,11 +512,83 @@
     return hints;
   }
 
+  async function discoverCurrentSource(card, name, destinationDoc) {
+    let row = candidateRow(destinationDoc, card);
+    if (!row) {
+      if (!name) return {reason: '副将の名前が未取得のため、現在の配置を確認できません。配置の登録画面でカード情報を再取得してください。'};
+      const start = deckUrl(1);
+      start.searchParams.set('search_configs[type]', '0');
+      start.searchParams.set('search_configs[q]', name);
+      const pages = new Set([start.href]);
+      const visited = new Set();
+      for (const href of pages) {
+        if (visited.has(href)) continue;
+        if (visited.size >= 100) return {reason: '副将の検索ページ数が上限を超えました。'};
+        visited.add(href);
+        const doc = await load(new URL(href), deckPath);
+        if (!doc.querySelector('#cardFileList')) return {reason: '副将のカード一覧を確認できません。'};
+        row = candidateRow(doc, card);
+        if (row) break;
+        for (const link of doc.querySelectorAll('ul.pager a[href]')) {
+          const target = new URL(link.getAttribute('href'), start);
+          const page = target.searchParams.get('p');
+          if (target.origin !== location.origin || target.pathname !== deckPath || !validId(page)) continue;
+          const next = new URL(start);
+          next.searchParams.set('p', page);
+          pages.add(next.href);
+        }
+      }
+    }
+    if (!row) return {reason: '対象副将の現在の配置をカード一覧で確認できません。'};
+    const blockers = cardBlockers(row);
+    if (blockers.length) return {reason: blockers.join('、')};
+    const masters = new Set();
+    for (const link of row.querySelectorAll('a[href]')) {
+      // Only the native current-master links establish a source; card previews do not.
+      const label = (link.textContent || link.querySelector('img')?.getAttribute('alt') || link.getAttribute('title') || '').replace(/\s+/g, '');
+      if (label !== '変更' && label !== '主将情報') continue;
+      const target = new URL(link.getAttribute('href'), location.origin);
+      if (target.origin !== location.origin) continue;
+      const master = label === '変更' && target.pathname === setPath
+        ? target.searchParams.get('cid') : label === '主将情報' ? thumbId(link) : null;
+      if (validId(master) && master !== card) masters.add(master);
+    }
+    if (!masters.size) {
+      return alreadyAssigned({querySelector: () => row}, card)
+        ? {reason: '装着中の副将の主将情報を確認できません。'} : {};
+    }
+    if (masters.size !== 1) return {reason: '副将の移動元の主将情報が一致しません。'};
+    const id = [...masters][0];
+    const doc = await load(new URL(setPath + '?cid=' + id + '&sub_p=1&sub_l=0&deck_mode=1&from_deck=true', location.origin), setPath);
+    const state = readState(doc, id);
+    const matches = [...state.slots].filter(([, data]) => data.card === card);
+    if (matches.length !== 1) return {reason: '現在の主将に対象副将が装着されていることを確認できません。'};
+    return {id, slot: matches[0][0]};
+  }
+
   async function apply(index) {
     const pattern = patterns[index];
     if (!pattern?.slots) throw new Error('先に配置を保存してください。');
     const saved = pattern.slots;
     const hints = sourceHints(saved);
+    const responseCache = new Map();
+    const unavailableHints = new Set();
+    const metrics = {get: 0, post: 0, reused: 0};
+    const started = performance.now();
+    activeSwitchMetrics = metrics;
+    const readApplySlot = async (id, slot, expected, force = false) => {
+      const cached = responseCache.get(id);
+      const current = cached?.state.slots.get(slot);
+      if (!force && current && (cached.slot === slot || current.card === expected)) {
+        metrics.reused++;
+        return {...cached, url: switchUrl(id, slot), current};
+      }
+      const view = await readSwitchSlot(id, slot);
+      if (view.state) responseCache.set(id, {...view, slot});
+      else responseCache.delete(id);
+      return view;
+    };
+    const changeApplySlot = (view, id, slot, card) => switchChange(view, id, slot, card, responseCache);
     const names = GM_getValue(cardInfoKey, {});
     let context = '';
     const issue = reason => {
@@ -524,7 +608,9 @@
     }
     const total = queue.length;
     const summary = () => pattern.name + '：切替 ' + completed + ' 枠、変更不要 ' + unchanged +
-      ' 枠、スキップ ' + skipped + ' 枠。';
+      ' 枠、スキップ ' + skipped + ' 枠。' +
+      ' 通信 GET ' + metrics.get + '／POST ' + metrics.post + '、再利用 ' + metrics.reused +
+      ' 回、' + ((performance.now() - started) / 1000).toFixed(1) + ' 秒。';
 
     try {
       status.textContent = '通常・警護デッキと南蛮太守の配置を確認中…';
@@ -537,13 +623,50 @@
       };
 
       const restore = async (id, slot, card) => {
-        const view = await readSwitchSlot(id, slot);
+        const view = await readApplySlot(id, slot, card);
         if (view.current?.card === card) return;
         if (!view.current || view.current.card !== null || view.current.disabled) {
           throw new Error('元の副将を戻せません（主将ID ' + id + '／枠ID ' + slot + '）。');
         }
-        const reason = await switchChange(view, id, slot, card);
+        const reason = await changeApplySlot(view, id, slot, card);
         if (reason) throw new Error('元の副将を戻せません（主将ID ' + id + '／枠ID ' + slot + '）。' + reason);
+      };
+
+      const openDestination = async (id, slot, card) => {
+        try {
+          return await readApplySlot(id, slot, card);
+        } catch (error) {
+          if (!error.unavailableSourceHint) throw error;
+        }
+        phase = '主将に戻すカードの装着先確認';
+        const source = await discoverCurrentSource(id, names[id]?.name, document);
+        if (source.reason) return {reason: source.reason};
+        if (!source.id) return {reason: '主将の副将設定画面を開けず、現在の装着先も確認できません。'};
+        const locked = protection(source.id, id);
+        if (locked) return {reason: locked};
+        const [now, governorsNow] = await Promise.all([protectedIds(), governorIds()]);
+        const protectedReason = deckBlocker(now, source.id, id) ||
+          ([source.id, id].some(value => governorsNow.has(value)) ? governorBlocker : '');
+        if (protectedReason) return {reason: protectedReason};
+        const current = await readApplySlot(source.id, source.slot, id, true);
+        if (current.current?.card !== id) return {reason: '主将に戻すカードの装着先が変わりました。'};
+        const blockers = cardBlockers(candidateRow(current.doc, source.id), true);
+        if (blockers.length) return {reason: blockers.join('、')};
+        if (current.current.disabled || Number(current.current.hp) !== 100) {
+          return {reason: '主将に戻すカードの副将枠が無効、またはHP100を確認できません。'};
+        }
+        phase = '副将を解除して主将に戻す';
+        const rejected = await changeApplySlot(current, source.id, source.slot, null);
+        if (rejected) return {reason: rejected};
+        try {
+          const view = await readApplySlot(id, slot, card, true);
+          if (view.reason) throw new Error(view.reason);
+          return {...view, releasedMaster: source};
+        } catch (error) {
+          try { await restore(source.id, source.slot, id); }
+          catch (restoreError) { issue('主将に戻したカードの復元失敗：' + restoreError.message); }
+          throw error;
+        }
       };
 
       const skip = reason => {
@@ -564,93 +687,133 @@
         if (locked) { skip(locked); continue; }
 
         phase = '切替先の確認';
-        let view = await readSwitchSlot(id, slot);
+        let view = await openDestination(id, slot, card);
         if (view.reason) { skip(view.reason); continue; }
-        const original = view.current.card;
-        for (const [currentSlot, data] of view.state.slots) {
-          hints.get(data.card)?.set(id + '/' + currentSlot, {id, slot: currentSlot});
-        }
-        if (original === card) { unchanged++; continue; }
-        const reasons = [
-          protection(id, original),
-          ...cardBlockers(candidateRow(view.doc, id), true),
-          ...(card ? candidateBlockers(view.doc, card) : [])
-        ].filter(Boolean);
-        if (reasons.length) { skip(reasons.join('、')); continue; }
-        if (view.current.disabled && !original) {
-          defer({id, slot, card, retried}, '副将枠が選択できません。');
-          continue;
-        }
-
-        let source;
-        const selectable = card && candidateRow(view.doc, card)
-          ?.querySelector('.sgBtnSelectMini a[onclick^="set_subgeneral("]');
-        if (card && !selectable) {
-          phase = '移動元の確認';
-          // Saved patterns provide hints. Only a matching current slot authorizes removal.
-          for (const hint of hints.get(card)?.values() || []) {
-            if (hint.id === id && hint.slot === slot) continue;
-            if (protection(hint.id, card)) continue;
-            const sourceView = hint.id === id
-              ? {...view, current: view.state.slots.get(hint.slot)}
-              : await readSwitchSlot(hint.id, hint.slot);
-            if (sourceView.current?.card !== card) continue;
-            const reason = protection(hint.id, card) ||
-              cardBlockers(candidateRow(sourceView.doc, hint.id), true).join('、') ||
-              (sourceView.current.disabled ? '移動元の副将枠が無効です。' : '') ||
-              (Number(sourceView.current.hp) < 100 ? '移動元の副将のHPが100未満です。' : '');
-            source = {...hint, reason};
-            break;
+        const releasedMaster = view.releasedMaster;
+        let keepMasterReleased = false;
+        try {
+          const original = view.current.card;
+          for (const [currentSlot, data] of view.state.slots) {
+            hints.get(data.card)?.set(id + '/' + currentSlot, {id, slot: currentSlot});
           }
-        }
-        if (source?.reason) { skip(source.reason); continue; }
-        if (card && !source && alreadyAssigned(view.doc, card)) {
-          defer({id, slot, card, retried}, '別の枠で使用中（移動元を確認できません）。');
-          continue;
-        }
-
-        if (source) {
-          // Recheck protected placements immediately before removing from another slot.
-          const [now, governorsNow] = await Promise.all([protectedIds(), governorIds()]);
-          const reason = deckBlocker(now, source.id, card) || deckBlocker(now, id, original) ||
-            ([source.id, id, card, original].some(value => governorsNow.has(value)) ? governorBlocker : '');
-          if (reason) { skip(reason); continue; }
-          const currentSource = await readSwitchSlot(source.id, source.slot);
-          if (currentSource.current?.card !== card) {
-            throw new Error('移動元の副将枠が操作直前に変わりました（主将ID ' + source.id + '）。');
+          if (original === card) { unchanged++; continue; }
+          const reasons = [
+            protection(id, original),
+            ...cardBlockers(candidateRow(view.doc, id), true),
+            ...(card ? candidateBlockers(view.doc, card) : [])
+          ].filter(Boolean);
+          if (reasons.length) { skip(reasons.join('、')); continue; }
+          if (view.current.disabled && !original) {
+            defer({id, slot, card, retried}, '副将枠が選択できません。');
+            continue;
           }
-          phase = '移動元からの解除';
-          const rejected = await switchChange(currentSource, source.id, source.slot, null);
-          if (rejected) { skip(rejected); continue; }
-          phase = '切替先の再確認';
-          view = await readSwitchSlot(id, slot);
-          if (view.current?.card !== original) throw new Error('移動先の枠が操作直前に変わりました。');
-        }
 
-        let detached = false;
-        let rejected = '';
-        if (original) {
-          phase = '副将の解除';
-          rejected = await switchChange(view, id, slot, null);
-          detached = !rejected;
-        }
-        if (!rejected && card) {
-          phase = '副将のセット';
-          if (detached) view = await readSwitchSlot(id, slot);
-          if (!view.current || view.current.card !== null) throw new Error('セット先の空き枠を確認できません。');
-          rejected = view.current.disabled ? '副将枠が無効です。' : await switchChange(view, id, slot, card);
-        }
-        if (rejected) {
-          phase = '元の配置の復元';
-          if (detached) await restore(id, slot, original);
-          if (source) await restore(source.id, source.slot, card);
-          if (rejected === assignedBlocker || rejected === '副将枠が無効です。') {
-            defer({id, slot, card, retried}, rejected);
+          let source;
+          let sourceFailure;
+          const selectable = card && candidateRow(view.doc, card)
+            ?.querySelector('.sgBtnSelectMini a[onclick^="set_subgeneral("]');
+          if (card && !selectable) {
+            phase = '移動元の確認';
+            for (let attempt = 0; attempt < 2 && !source; attempt++) {
+              if (attempt === 1) {
+                const discovered = await discoverCurrentSource(card, names[card]?.name, view.doc);
+                if (discovered.reason) { sourceFailure = discovered.reason; break; }
+                if (discovered.id) {
+                  sourceFailure = protection(discovered.id, card);
+                  if (sourceFailure) break;
+                  if (!hints.has(card)) hints.set(card, new Map());
+                  hints.get(card).set(discovered.id + '/' + discovered.slot, discovered);
+                }
+              }
+              // Saved patterns provide hints. Only a matching current slot authorizes removal.
+              for (const hint of hints.get(card)?.values() || []) {
+                if (hint.id === id && hint.slot === slot) continue;
+                if (protection(hint.id, card)) continue;
+                if (unavailableHints.has(hint.id)) continue;
+                let sourceView;
+                try {
+                  sourceView = hint.id === id
+                    ? {...view, current: view.state.slots.get(hint.slot)}
+                    : await readApplySlot(hint.id, hint.slot, card);
+                } catch (error) {
+                  if (!error.unavailableSourceHint) throw error;
+                  unavailableHints.add(hint.id);
+                  responseCache.delete(hint.id);
+                  continue;
+                }
+                if (sourceView.current?.card !== card) continue;
+                const reason = protection(hint.id, card) ||
+                  cardBlockers(candidateRow(sourceView.doc, hint.id), true).join('、') ||
+                  (sourceView.current.disabled ? '移動元の副将枠が無効です。' : '') ||
+                  (Number(sourceView.current.hp) < 100 ? '移動元の副将のHPが100未満です。' : '');
+                source = {...hint, reason};
+                break;
+              }
+            }
+          }
+          if (sourceFailure) { skip(sourceFailure); continue; }
+          if (source?.reason) { skip(source.reason); continue; }
+          if (card && !source && alreadyAssigned(view.doc, card)) {
+            defer({id, slot, card, retried}, '別の枠で使用中（移動元を確認できません）。');
+            continue;
+          }
+
+          if (source) {
+            // Recheck protected placements immediately before removing from another slot.
+            const [now, governorsNow] = await Promise.all([protectedIds(), governorIds()]);
+            const reason = deckBlocker(now, source.id, card) || deckBlocker(now, id, original) ||
+              ([source.id, id, card, original].some(value => governorsNow.has(value)) ? governorBlocker : '');
+            if (reason) { skip(reason); continue; }
+            const currentSource = await readApplySlot(source.id, source.slot, card, true);
+            if (currentSource.current?.card !== card) {
+              throw new Error('移動元の副将枠が操作直前に変わりました（主将ID ' + source.id + '）。');
+            }
+            phase = '移動元からの解除';
+            const rejected = await changeApplySlot(currentSource, source.id, source.slot, null);
+            if (rejected) { skip(rejected); continue; }
+            phase = '切替先の再確認';
+            view = await readApplySlot(id, slot, original, true);
+            if (view.current?.card !== original) throw new Error('移動先の枠が操作直前に変わりました。');
+          }
+
+          let detached = false;
+          let rejected = '';
+          if (original) {
+            phase = '副将の解除';
+            rejected = await changeApplySlot(view, id, slot, null);
+            detached = !rejected;
+          }
+          if (!rejected && card) {
+            phase = '副将のセット';
+            if (detached) view = await readApplySlot(id, slot, card);
+            if (!view.current || view.current.card !== null) throw new Error('セット先の空き枠を確認できません。');
+            rejected = view.current.disabled ? '副将枠が無効です。' : await changeApplySlot(view, id, slot, card);
+          }
+          if (rejected) {
+            phase = '元の配置の復元';
+            if (detached) await restore(id, slot, original);
+            if (source) await restore(source.id, source.slot, card);
+            if (rejected === assignedBlocker || rejected === '副将枠が無効です。') {
+              defer({id, slot, card, retried}, rejected);
+            } else {
+              skip(rejected);
+            }
           } else {
-            skip(rejected);
+            completed++;
+            keepMasterReleased = true;
           }
-        } else {
-          completed++;
+        } finally {
+          if (releasedMaster && !keepMasterReleased) {
+            try {
+              const current = await readApplySlot(id, slot, card, true);
+              if ([...current.state.slots.values()].some(data => data.card)) {
+                throw new Error('副将が装着されているため、主将に戻したカードはファイルに残します。');
+              }
+              await restore(releasedMaster.id, releasedMaster.slot, id);
+            } catch (error) {
+              issue('主将に戻したカードの復元を確認できません：' + error.message);
+            }
+          }
         }
       }
       status.textContent = summary();
@@ -659,6 +822,9 @@
       const pending = total - completed - unchanged - skipped - Number(active);
       status.textContent = summary() + ' ' + phase + 'で中断（未処理 ' + pending + ' 枠）。' +
         (error.gameMessage ? ' ' + error.gameMessage : '');
+    } finally {
+      activeSwitchMetrics = null;
+      responseCache.clear();
     }
   }
 
