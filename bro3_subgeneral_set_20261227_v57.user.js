@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         bro3_subgeneral_set_20261228_v54
+// @name         bro3_subgeneral_set_20261228_v57
 // @namespace    bro3_subgeneral_set
-// @version      20261228-v54
-// @description  副将配置を10パターンに保存・切替し、操作パネルの最小化・応答再利用・装着中副将の移動元確認・副将から主将への切替に対応するテスト版（20261228-v54）
+// @version      20261228-v57
+// @description  副将配置を10パターンに保存・切替し、操作パネルの最小化・応答再利用・装着中副将の移動元確認・副将から主将への切替・復元時の安全確認に対応するテスト版（20261228-v57）
 // @match        https://*.3gokushi.jp/card/deck.php*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -43,11 +43,25 @@
     const index = rarityOrder.indexOf(rarity);
     return index >= 0 && index <= rarityOrder.indexOf(limit);
   }
+  const minimizedKey = 'panelMinimized:' + location.hostname;
+  let minimized = GM_getValue(minimizedKey, false) === true;
+  const backgroundTasks = new Set();
+  function registerBackgroundTask(active, pause, resume) {
+    for (const task of backgroundTasks) {
+      if (!task.active()) {
+        task.pause();
+        backgroundTasks.delete(task);
+      }
+    }
+    const task = {active, pause, resume};
+    backgroundTasks.add(task);
+    if (!minimized) resume();
+  }
   const panel = document.createElement('fieldset');
   const heading = document.createElement('legend');
   const status = document.createElement('p');
   status.setAttribute('role', 'status');
-  heading.textContent = '副将セットツール（bro3_subgeneral_set_20261228_v54）テスト版';
+  heading.textContent = '副将セットツール（bro3_subgeneral_set_20261228_v57）テスト版';
   panel.append(heading, status);
   status.style.whiteSpace = 'pre-wrap';
   const issues = document.createElement('details');
@@ -512,10 +526,27 @@
     return hints;
   }
 
+  function currentMasterIds(row, card) {
+    if (!row) return new Set();
+    const masters = new Set();
+    for (const link of row.querySelectorAll('a[href]')) {
+      // Only the native current-master links establish a source; card previews do not.
+      const label = (link.textContent || link.querySelector('img')?.getAttribute('alt') || link.getAttribute('title') || '').replace(/\s+/g, '');
+      if (label !== '変更' && label !== '主将情報') continue;
+      const target = new URL(link.getAttribute('href'), location.origin);
+      if (target.origin !== location.origin) continue;
+      const master = label === '変更' && target.pathname === setPath
+        ? target.searchParams.get('cid') : label === '主将情報' ? thumbId(link) : null;
+      if (validId(master) && master !== card) masters.add(master);
+    }
+    return masters;
+  }
+
   async function discoverCurrentSource(card, name, destinationDoc) {
     let row = candidateRow(destinationDoc, card);
-    if (!row) {
+    if (!row || !currentMasterIds(row, card).size) {
       if (!name) return {reason: '副将の名前が未取得のため、現在の配置を確認できません。配置の登録画面でカード情報を再取得してください。'};
+      row = null;
       const start = deckUrl(1);
       start.searchParams.set('search_configs[type]', '0');
       start.searchParams.set('search_configs[q]', name);
@@ -542,17 +573,7 @@
     if (!row) return {reason: '対象副将の現在の配置をカード一覧で確認できません。'};
     const blockers = cardBlockers(row);
     if (blockers.length) return {reason: blockers.join('、')};
-    const masters = new Set();
-    for (const link of row.querySelectorAll('a[href]')) {
-      // Only the native current-master links establish a source; card previews do not.
-      const label = (link.textContent || link.querySelector('img')?.getAttribute('alt') || link.getAttribute('title') || '').replace(/\s+/g, '');
-      if (label !== '変更' && label !== '主将情報') continue;
-      const target = new URL(link.getAttribute('href'), location.origin);
-      if (target.origin !== location.origin) continue;
-      const master = label === '変更' && target.pathname === setPath
-        ? target.searchParams.get('cid') : label === '主将情報' ? thumbId(link) : null;
-      if (validId(master) && master !== card) masters.add(master);
-    }
+    const masters = currentMasterIds(row, card);
     if (!masters.size) {
       return alreadyAssigned({querySelector: () => row}, card)
         ? {reason: '装着中の副将の主将情報を確認できません。'} : {};
@@ -623,7 +644,11 @@
       };
 
       const restore = async (id, slot, card) => {
-        const view = await readApplySlot(id, slot, card);
+        const [now, governorsNow] = await Promise.all([protectedIds(), governorIds()]);
+        const locked = deckBlocker(now, id, card) ||
+          ([id, card].some(value => governorsNow.has(value)) ? governorBlocker : '');
+        if (locked) throw new Error('復元先が保護対象です。' + locked);
+        const view = await readApplySlot(id, slot, card, true);
         if (view.current?.card === card) return;
         if (!view.current || view.current.card !== null || view.current.disabled) {
           throw new Error('元の副将を戻せません（主将ID ' + id + '／枠ID ' + slot + '）。');
@@ -696,7 +721,11 @@
           for (const [currentSlot, data] of view.state.slots) {
             hints.get(data.card)?.set(id + '/' + currentSlot, {id, slot: currentSlot});
           }
-          if (original === card) { unchanged++; continue; }
+          if (original === card) {
+            unchanged++;
+            keepMasterReleased = true;
+            continue;
+          }
           const reasons = [
             protection(id, original),
             ...cardBlockers(candidateRow(view.doc, id), true),
@@ -765,7 +794,7 @@
               ([source.id, id, card, original].some(value => governorsNow.has(value)) ? governorBlocker : '');
             if (reason) { skip(reason); continue; }
             const currentSource = await readApplySlot(source.id, source.slot, card, true);
-            if (currentSource.current?.card !== card) {
+            if (currentSource.current?.card !== card || Number(currentSource.current.hp) < 100) {
               throw new Error('移動元の副将枠が操作直前に変わりました（主将ID ' + source.id + '）。');
             }
             phase = '移動元からの解除';
@@ -776,6 +805,19 @@
             if (view.current?.card !== original) throw new Error('移動先の枠が操作直前に変わりました。');
           }
 
+          if (!source) {
+            phase = '変更直前の保護確認';
+            const [now, governorsNow] = await Promise.all([protectedIds(), governorIds()]);
+            const locked = deckBlocker(now, id, original) || deckBlocker(now, id, card) ||
+              ([id, original, card].some(value => governorsNow.has(value)) ? governorBlocker : '');
+            if (locked) { skip(locked); continue; }
+            // Discovery may take several requests. Confirm the target before removing its card.
+            const latest = await readApplySlot(id, slot, original, true);
+            if (latest.current?.card !== original) {
+              throw new Error('確認中に切替先の副将配置が変わりました。');
+            }
+            view = latest;
+          }
           let detached = false;
           let rejected = '';
           if (original) {
@@ -811,7 +853,7 @@
               }
               await restore(releasedMaster.id, releasedMaster.slot, id);
             } catch (error) {
-              issue('主将に戻したカードの復元を確認できません：' + error.message);
+              throw new Error('主将に戻したカードの復元を確認できません：' + error.message);
             }
           }
         }
@@ -1043,10 +1085,17 @@
     area.replaceChildren(save, count, candidates);
     update();
     const observer = new MutationObserver(() => {
-      if (area.isConnected) update();
-      else observer.disconnect();
+      if (minimized || !area.isConnected) observer.disconnect();
+      else update();
     });
-    observer.observe(document.body, {childList: true, subtree: true});
+    registerBackgroundTask(
+      () => area.isConnected,
+      () => observer.disconnect(),
+      () => {
+        update();
+        observer.observe(document.body, {childList: true, subtree: true});
+      }
+    );
   }
 
   function closeEditor(editor) {
@@ -1138,8 +1187,13 @@
     editor.hidden = false;
     const update = () => render.forEach(draw => draw());
     update();
-    const isOpen = () => !editor.hidden && editor.firstElementChild === list;
-    void fillEditorInfo(entries, info, isOpen, update).catch(() => {});
+    const active = () => !editor.hidden && editor.firstElementChild === list && editor.isConnected;
+    let generation = 0;
+    registerBackgroundTask(active, () => { generation++; }, () => {
+      const currentGeneration = ++generation;
+      const isOpen = () => !minimized && active() && generation === currentGeneration;
+      void fillEditorInfo(entries, info, isOpen, update).catch(() => {});
+    });
   }
 
   const editors = [];
@@ -1171,8 +1225,6 @@
   settings.append(rarityLabel, help);
   const toolbar = document.createElement('div');
   toolbar.className = 'sg-toolbar';
-  const minimizedKey = 'panelMinimized:' + location.hostname;
-  let minimized = GM_getValue(minimizedKey, false) === true;
   const minimizeButton = button('', () => {
     minimized = !minimized;
     GM_setValue(minimizedKey, minimized);
@@ -1184,6 +1236,13 @@
     minimizeButton.textContent = minimized ? '＋ 元に戻す' : '− 最小化';
     minimizeButton.setAttribute('aria-expanded', String(!minimized));
     editToggle.hidden = minimized;
+    for (const task of backgroundTasks) {
+      if (!task.active()) {
+        task.pause();
+        backgroundTasks.delete(task);
+      } else if (minimized) task.pause();
+      else task.resume();
+    }
   }
   toolbar.append(editToggle, minimizeButton);
   status.before(toolbar, settings);
